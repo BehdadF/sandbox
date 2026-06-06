@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# sandbox-claude — run Claude Code in an isolated container
+# Usage: sandbox-claude
+#
+# Must be run from an allowed directory (see ~/.config/sandbox/allowed-dirs).
+# Ensures a git repo with an initial commit exists so you can always
+# revert to the state before Claude made changes.
+
+set -euo pipefail
+
+SANDBOX_VERSION="1.0.0"
+SANDBOX_IMAGE="sandbox:latest"
+SANDBOX_CONFIG="${HOME}/.config/sandbox/allowed-dirs"
+
+# ---------- version ----------
+if [[ "${1:-}" == "--version" || "${1:-}" == "-v" ]]; then
+  echo "sandbox-claude $SANDBOX_VERSION"
+  exit 0
+fi
+
+# ---------- help ----------
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  cat <<'EOF'
+sandbox-claude — run Claude Code in an isolated container
+
+Usage: sandbox-claude
+
+Mounts the current directory into a container and launches Claude Code.
+Claude can read/write project files but has zero access to anything
+else on your machine.
+
+Before launching, ensures a git repo with an initial commit exists
+so you can always revert Claude's changes.
+
+Requires:
+  - ANTHROPIC_API_KEY environment variable set
+  - Current directory must be in an allowed directory
+    (see ~/.config/sandbox/allowed-dirs)
+  - Docker daemon running (OrbStack, Docker Desktop, etc.)
+
+After exiting Claude:
+  git diff                # see what changed
+  git reset --hard HEAD   # revert everything
+EOF
+  exit 0
+fi
+
+# ---------- check Docker ----------
+if ! command -v docker &>/dev/null; then
+  echo "Error: Docker CLI not found. Install OrbStack, Docker Desktop, or Podman."
+  exit 1
+fi
+if ! docker info &>/dev/null 2>&1; then
+  echo "Error: Docker daemon is not running."
+  echo "  OrbStack:       open -a OrbStack"
+  echo "  Docker Desktop: open -a Docker"
+  exit 1
+fi
+
+# ---------- check API key ----------
+if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+  echo "Error: ANTHROPIC_API_KEY environment variable is not set."
+  echo "  export ANTHROPIC_API_KEY='sk-ant-...'"
+  exit 1
+fi
+
+# ---------- blocklist: paths that must never be mounted ----------
+BLOCKED_PATHS=(
+  "/" "/etc" "/var" "/tmp" "/usr" "/bin" "/sbin" "/lib"
+  "${HOME}/.ssh" "${HOME}/.gnupg" "${HOME}/.aws" "${HOME}/.docker"
+  "${HOME}/.config" "${HOME}/.kube" "${HOME}/.npmrc" "${HOME}/.netrc"
+  "${HOME}/.bash_history" "${HOME}/.zsh_history"
+)
+BLOCKED_EXACT=("${HOME}")
+
+_check_blocked() {
+  local target="$1"
+  for blocked in "${BLOCKED_EXACT[@]}"; do
+    blocked="$(cd "$blocked" 2>/dev/null && pwd -P)" || continue
+    if [[ "$target" == "$blocked" ]]; then
+      echo "Error: mounting $target is blocked for security reasons."
+      return 1
+    fi
+  done
+  for blocked in "${BLOCKED_PATHS[@]}"; do
+    blocked="$(cd "$blocked" 2>/dev/null && pwd -P)" || continue
+    if [[ "$target" == "$blocked" || "$target" == "$blocked"/* ]]; then
+      echo "Error: mounting $target is blocked for security reasons."
+      return 1
+    fi
+  done
+  return 0
+}
+
+# ---------- allowlist check ----------
+_check_allowed() {
+  local target="$1"
+  if [[ ! -f "$SANDBOX_CONFIG" ]]; then
+    echo "Error: allowlist not found at $SANDBOX_CONFIG"
+    echo "Create it with one allowed directory per line."
+    return 1
+  fi
+  local perms
+  perms="$(stat -f %Lp "$SANDBOX_CONFIG" 2>/dev/null || stat -c %a "$SANDBOX_CONFIG" 2>/dev/null)"
+  if [[ "$perms" != "600" ]]; then
+    echo "Error: $SANDBOX_CONFIG has unsafe permissions ($perms). Run: chmod 600 $SANDBOX_CONFIG"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    local allowed="${line/#\~/$HOME}"
+    allowed="$(cd "$allowed" 2>/dev/null && pwd -P)" || continue
+    if [[ "$target" == "$allowed" || "$target" == "$allowed"/* ]]; then
+      return 0
+    fi
+  done < "$SANDBOX_CONFIG"
+  echo "Error: $(pwd -P) is not in an allowed directory."
+  echo "Allowed directories (from $SANDBOX_CONFIG):"
+  grep -v '^\s*#' "$SANDBOX_CONFIG" | grep -v '^\s*$' | sed 's/^/  /'
+  return 1
+}
+
+_check_blocked "$(pwd -P)" || exit 1
+_check_allowed "$(pwd -P)" || exit 1
+
+# ---------- git safety net ----------
+_git_init_commit() {
+  # Warn if sensitive files would be committed
+  local sensitive
+  sensitive=$(find . \
+    -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' \
+    -o -name '*.p12' -o -name '*.pfx' -o -name '*.secret' \
+    -o -name 'credentials.json' -o -name 'service-account*.json' \
+    -o -name '.npmrc' -o -name '.netrc' -o -name '.htpasswd' \
+    -o -name 'id_rsa' -o -name 'id_ed25519' -o -name '*.privkey' \
+    2>/dev/null | head -10)
+  if [[ -n "$sensitive" ]]; then
+    echo "Warning: sensitive files detected that would be committed:"
+    echo "$sensitive" | sed 's/^/  /'
+    echo ""
+    read -rp "Continue with initial commit? [y/N] " answer
+    [[ ! "$answer" =~ ^[Yy]$ ]] && { echo "Aborted. Add a .gitignore first, then retry."; exit 1; }
+  fi
+  git init && git add -A && git commit -m "initial state (pre-sandbox)"
+}
+
+if ! git rev-parse --git-dir > /dev/null 2>&1; then
+  _git_init_commit
+elif [ -z "$(git log --oneline -1 2>/dev/null)" ]; then
+  _git_init_commit
+fi
+
+# Create an isolated network for this container (cleaned up on exit)
+_sandbox_net="sandbox-claude-$$-$(date +%s)"
+_cleanup() {
+  for cid in $(docker network inspect "$_sandbox_net" -f '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null); do
+    docker network disconnect -f "$_sandbox_net" "$cid" >/dev/null 2>&1 || true
+  done
+  docker network rm "$_sandbox_net" >/dev/null 2>&1 || true
+}
+trap _cleanup EXIT INT TERM
+trap '' PIPE
+
+docker network create --internal=false "$_sandbox_net" >/dev/null 2>&1
+
+# Use -it only when stdin is a terminal
+_tty_flag="-it"
+[[ ! -t 0 ]] && _tty_flag="-i"
+
+docker run --rm $_tty_flag \
+  --network "$_sandbox_net" \
+  --security-opt=no-new-privileges \
+  --memory=4g --cpus=2 --pids-limit=256 \
+  --ulimit nofile=1024:2048 --ulimit core=0 \
+  --cap-drop=ALL \
+  --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=FOWNER \
+  --cap-add=SETUID --cap-add=SETGID --cap-add=NET_BIND_SERVICE \
+  --cap-add=SYS_CHROOT --cap-add=KILL \
+  -v "$(pwd -P):/work:rw" \
+  -w /work \
+  -e ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY}" \
+  -p 127.0.0.1:3000:3000 -p 127.0.0.1:5173:5173 \
+  -p 127.0.0.1:8000:8000 -p 127.0.0.1:8080:8080 \
+  "$SANDBOX_IMAGE" \
+  claude
